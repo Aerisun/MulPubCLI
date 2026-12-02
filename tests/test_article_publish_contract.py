@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
 from mulpubcli.core import Article
 from mulpubcli.browser import LoginResult
@@ -461,6 +462,61 @@ def test_netease_first_click_success_does_not_click_publish_again():
     assert publisher._submit_editor(page) is False
     assert page.clicks == 1
     assert publisher.submitted_id == "L8DBTPLM0556PYDT"
+
+
+def test_netease_image_upload_preserves_expired_session_code(tmp_path):
+    cover = tmp_path / "cover.png"
+    Image.new("RGB", (1, 1)).save(cover)
+    client = NeteaseWeb.__new__(NeteaseWeb)
+    response = SimpleNamespace(status_code=200, json=lambda: {"code": "100021", "msg": "secret"})
+    client.http = SimpleNamespace(request=lambda *a, **k: response)
+
+    with pytest.raises(HTTPFailure) as error:
+        client.upload_image(cover)
+
+    assert error.value.kind == "authentication_required"
+    assert error.value.code == 100021
+    assert "重新登录" in error.value.user_message()
+    assert "secret" not in str(error.value)
+
+
+@pytest.mark.parametrize("operation", ["saveDraft", "publish"])
+def test_netease_editor_expired_receipt_stops_without_resubmitting(tmp_path, monkeypatch, operation):
+    article = _article(tmp_path)
+    store = StorageLayout(tmp_path)
+    cred = store.credentials("netease")
+    cred.parent.mkdir(parents=True, exist_ok=True)
+    cred.write_text(json.dumps({"cookies": [{"name": "session", "value": "test"}]}))
+    body = json.dumps({"message": "secret" * 120, "code": "100021"})
+    response = SimpleNamespace(url="https://mp.163.com/wemedia/article/status/api/publishV2.do",
+                               request=SimpleNamespace(post_data="operation=" + operation),
+                               text=lambda: body, status=200)
+    clicks = []
+
+    def login(_loginer, _url, perform, **kwargs):
+        publisher = perform.__self__
+        if operation == "saveDraft":
+            page = SimpleNamespace(on=lambda event, receive: receive(response))
+            publisher._wait_for_draft_save(page)
+        else:
+            def click(*_args, **_kwargs):
+                clicks.append("publish")
+                page.receive(response)
+
+            page = SimpleNamespace(on=lambda event, receive: setattr(page, "receive", receive),
+                                   click=click, wait_for_timeout=lambda _ms: None)
+            publisher._submit_editor(page)
+        pytest.fail("平台已明确拒绝，不能继续提交")
+
+    monkeypatch.setattr("mulpubcli.browser.PlaywrightLoginer.login", login)
+    monkeypatch.setattr(NeteaseBrowserPublish, "_published_ids", lambda self: set())
+    result = _netease_browser_publish(article, store)
+
+    assert result.status == "failed"
+    assert result.verification == "authentication_required"
+    assert "重新登录" in result.message and "100021" in result.message
+    assert "secret" not in result.message
+    assert clicks == ([] if operation == "saveDraft" else ["publish"])
 
 
 def test_netease_waits_for_editor_draft_save_before_publication():

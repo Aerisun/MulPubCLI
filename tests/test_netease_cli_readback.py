@@ -92,10 +92,27 @@ def test_publish_does_not_enable_phone_check_readback_exception(tmp_path, phone_
     assert phone_check_clients == [("GET", "/wemedia/navinfo.do")]
 
 
+def test_expired_quota_check_stops_before_opening_editor(tmp_path, monkeypatch):
+    article = Article("测试标题", "正文", tmp_path / "cover.png")
+    client = NeteaseWeb(session=requests.Session())
+    client.http.session.cookies.set("NTESwebSI", "test", domain="mp.163.com")
+    monkeypatch.setattr(client.http, "json", lambda *a, **k: {"code": 100021})
+    monkeypatch.setattr(cli, "_load_client", lambda *a, **k: client)
+    monkeypatch.setattr(cli, "_netease_browser_publish",
+                        lambda *a, **k: pytest.fail("账号已失效，不能打开发布编辑器"))
+
+    result = cli._do_publish("netease", article, StorageLayout(tmp_path))
+
+    assert result.status == "failed"
+    assert result.verification == "authentication_required"
+    assert "尚未提交" in result.message and "重新登录" in result.message
+
+
 @pytest.mark.parametrize("phone_check_after_renewal", [False, True])
 def test_readback_client_still_renews_confirmed_expired_credentials(tmp_path, monkeypatch, phone_check_after_renewal):
-    expired = SimpleNamespace(account=lambda: (_ for _ in ()).throw(
-        HTTPFailure("expired", kind="authentication_required")), close=lambda: None)
+    expired = NeteaseWeb(session=requests.Session())
+    expired.http.session.cookies.set("NTESwebSI", "test", domain="mp.163.com")
+    monkeypatch.setattr(expired.http, "json", lambda *a, **k: {"code": "100021"})
     def account():
         if phone_check_after_renewal:
             raise HTTPFailure("phone verification", kind="verification_required", code=100030)

@@ -22,6 +22,7 @@ HOSTS = {'mp.163.com', 'www.163.com'}
 USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
               '(KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36')
 SESSION_COOKIE = 'NTESwebSI'
+NOT_LOGGED_IN = 100021
 DAILY_QUOTA_MESSAGE = '网易今日发布数量已达最大值（每日 6 篇），请明日再试'
 
 
@@ -41,6 +42,14 @@ def is_daily_quota_rejection(message: str) -> bool:
         '今日发布数量已达最大值', '今日发布数量已达上限',
         '今日发文数量已达上限', '已达每日发布上限',
     ))
+
+
+def raise_if_logged_out(code, *, status_code=None, request_method=None, request_target=None):
+    if isinstance(code, (int, str)) and str(code) == str(NOT_LOGGED_IN):
+        raise HTTPFailure("网易登录态已失效，请重新登录", kind="authentication_required",
+                          code=NOT_LOGGED_IN, status_code=status_code, request_method=request_method,
+                          request_target=request_target)
+
 
 # attachment URL host 由 picupload 返回，供存储/回读做兜底（不是网络目标）。
 _ATTACH_HOST = '.ws.126.net'
@@ -178,6 +187,8 @@ class NeteaseWeb:
             raise HTTPFailure(f'网易{what}缺少明确业务状态，已停止', kind='invalid_response')
         code = int(code)
         if code not in expect_code:
+            raise_if_logged_out(code, status_code=200, request_method=request_method,
+                                request_target=request_target)
             msg = payload.get("msg") or payload.get("message") or ""
             if what == "投稿" and is_daily_quota_rejection(str(msg)):
                 raise HTTPFailure(DAILY_QUOTA_MESSAGE, kind="limit", code=code)
@@ -253,6 +264,8 @@ class NeteaseWeb:
         except ValueError:
             raise HTTPFailure('网易图片上传未返回有效 JSON', kind='invalid_response') from None
         if type(payload.get('code')) is not int or payload['code'] != 200:
+            raise_if_logged_out(payload.get("code"), status_code=response.status_code, request_method="POST",
+                                request_target="mp.163.com/api/v3/upload/picupload")
             raise HTTPFailure('网易图片上传失败', kind='platform_rejected')
         data = payload.get('data')
         if not isinstance(data, dict):
