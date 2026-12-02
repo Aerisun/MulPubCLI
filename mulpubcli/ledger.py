@@ -92,6 +92,17 @@ class ResultLedger:
         digest = hashlib.sha256(content).hexdigest()[:20]
         return self.directory / f"{platform}-{digest}.json"
 
+    def legacy_task_record(self, platform: str, task_id: str) -> dict:
+        """Find a pre-submission-key receipt, even if its media directory is gone."""
+        with self._locked():
+            for path in self.directory.glob(f"{platform}-*.json"):
+                if path.name.startswith(f"{platform}-submission-"):
+                    continue
+                data = self._read(path)
+                if data.get("task_id") == task_id:
+                    return data
+            return {}
+
     def migrate_record(self, platform: str, article: Article, *, original_cover=None):
         """Associate a legacy record only after recomputing its original full-input key."""
         with self._locked():

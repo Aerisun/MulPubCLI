@@ -1441,9 +1441,10 @@ def _unsubmitted_login_failure(platform: str, error: HTTPFailure) -> PublishResu
 
 
 def _do_publish(platform: str, article: Article, store: StorageLayout, *,
-                proxy: str | None = None, declaration: str = 'none') -> PublishResult:
+                proxy: str | None = None, declaration: str = 'none',
+                auto_renew: bool = True) -> PublishResult:
     try:
-        client = _load_client(platform, store, proxy=proxy)
+        client = _load_client(platform, store, proxy=proxy, auto_renew=auto_renew)
     except HTTPFailure as exc:
         # Loading/renewing credentials cannot have submitted this article.
         return _unsubmitted_login_failure(platform, exc)

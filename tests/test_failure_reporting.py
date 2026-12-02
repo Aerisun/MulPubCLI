@@ -328,3 +328,25 @@ def test_read_only_probe_persists_verified_sohu_cookie_without_password_login(tm
     monkeypatch.setattr(SohuWeb, "account", expired)
     assert cli._probe_credential("sohu", store, auto_renew=False)["status"] == "needs_login"
     assert path.read_bytes() == before_failure
+
+
+@pytest.mark.parametrize("allow_renew", [True, False])
+def test_sohu_publisher_can_leave_reauthentication_to_customer(tmp_path, monkeypatch, allow_renew):
+    calls = []
+    def renew(*args, **kwargs):
+        calls.append("login")
+        raise HTTPFailure("expired", kind="authentication_required")
+    monkeypatch.setattr(cli, "_auto_renew_credentials", renew)
+    store = StorageLayout(tmp_path)
+    options = {} if allow_renew else {"auto_renew": False}
+    result = cli._do_publish("sohu", Article("内部稿", "正文", tmp_path / "cover"), store, **options)
+    assert result.status == "failed" and "尚未提交" in result.message
+    assert calls == (["login"] if allow_renew else [])
+
+
+def test_legacy_submission_recovery_uses_original_task_and_platform(tmp_path):
+    ledger = cli.ResultLedger(tmp_path)
+    (tmp_path / "sohu-old-attempt-example.json").write_text('{"task_id":"original","stage":"submitted","remote_id":"42"}')
+    (tmp_path / "netease-old.json").write_text('{"task_id":"other","remote_id":"100"}')
+    assert ledger.legacy_task_record("sohu", "original")["remote_id"] == "42"
+    assert ledger.legacy_task_record("sohu", "other") == {}
