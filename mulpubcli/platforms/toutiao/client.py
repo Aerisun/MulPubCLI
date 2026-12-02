@@ -546,16 +546,23 @@ class ToutiaoWeb:
     def publish(self, article: Article, *, checkpoint=None, public=True):
         if not 2 <= len(article.title) <= 30 or not article.body.strip() or len(article.body.encode()) > 1_000_000:
             return PublishResult('failed', '头条标题须为 2～30 字、正文非空且不超过本地 1MB 上限；不会自动截断', platform=PLATFORM)
+
+        def before_submit_failure(stage, exc, action="尚未投稿"):
+            if isinstance(exc, HTTPFailure):
+                return PublishResult("failed", f"{stage}：{exc.user_message()}；{action}",
+                                     platform=PLATFORM, verification=exc.safe_details()["kind"])
+            return PublishResult("failed", f"{stage}：{type(exc).__name__}；{action}", platform=PLATFORM)
+
         try:
             self.account()
         except Exception as exc:
-            return PublishResult('failed', f'头条账号预检停止：{type(exc).__name__}；尚未上传或投稿', platform=PLATFORM)
+            return before_submit_failure("头条账号预检停止", exc, "尚未上传或投稿")
         if not self.mobile_bound:
             return PublishResult('failed', '头条要求先绑定手机号；尚未上传或投稿', platform=PLATFORM)
         try:
             image = self.upload_image(article.cover)
         except Exception as exc:
-            return PublishResult('failed', f'头条封面上传停止：{type(exc).__name__}；尚未投稿', platform=PLATFORM)
+            return before_submit_failure("头条封面上传停止", exc)
 
         # ── Upload body images ──────────────────────────────────────────────
         image_map: dict[str, str] = {str(article.cover): image['url']}
@@ -566,9 +573,7 @@ class ToutiaoWeb:
                 image_map[str(img_path)] = body_img['url']
                 media_uris.append(body_img['uri'])
             except Exception as exc:
-                return PublishResult('failed',
-                    f'头条正文图片上传停止（{img_path.name}）：{type(exc).__name__}；尚未投稿',
-                    platform=PLATFORM)
+                return before_submit_failure(f"头条正文图片上传停止（{img_path.name}）", exc)
 
         article_id = ''
         try:
@@ -588,6 +593,9 @@ class ToutiaoWeb:
         except HTTPFailure as exc:
             if exc.kind == 'account_setup_required' and not article_id:
                 return PublishResult('failed', str(exc), platform=PLATFORM)
+            if exc.kind in ('authentication_required', 'verification_required'):
+                return PublishResult('pending', f'头条写入或回读结果待核验：{exc.user_message()}；不会重发',
+                                     platform=PLATFORM, verification=exc.kind)
             return PublishResult('pending', f'头条写入或回读结果待核验：{exc}；不会重发', platform=PLATFORM)
         except Exception as exc:
             return PublishResult('pending', f'头条写入或回读结果待核验：{type(exc).__name__}；不会重发', platform=PLATFORM)
