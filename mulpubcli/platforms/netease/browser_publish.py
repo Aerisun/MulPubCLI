@@ -27,7 +27,7 @@ from urllib.parse import parse_qsl
 from mulpubcli.http import HTTPFailure
 from mulpubcli.renderer import plain_markdown_text
 
-from .client import DAILY_QUOTA_MESSAGE, is_daily_quota_rejection
+from .client import DAILY_QUOTA_MESSAGE, NOT_LOGGED_IN, is_daily_quota_rejection, raise_if_logged_out
 
 _IMAGE_PASTE_JS = """({b64, name, mime_type}) => {
     const bin = atob(b64);
@@ -322,7 +322,7 @@ class NeteaseBrowserPublish:
         if not responses:
             raise HTTPFailure('网易编辑器未确认草稿保存，已停止公开发布', kind='validation')
         try:
-            body = responses[-1].text()[:600]
+            body = responses[-1].text()
             code = _publish_code(body)
             from .client import _doc_id
             draft_id = _doc_id(json.loads(body).get('data')) if code == 1 else ''
@@ -355,7 +355,7 @@ class NeteaseBrowserPublish:
             if not pv2:
                 return None
             try:
-                body = pv2[-1].text()[:600]
+                body = pv2[-1].text()
             except Exception:
                 return None
             code = _publish_code(body)
@@ -470,8 +470,9 @@ class NeteaseBrowserPublish:
             result = loginer.login(self._URL, self._perform, headless=headless,
                                    max_human_wait_ms=timeout_ms, viewport=(1600, 1000))
         except Exception as exc:
-            if not self._submission_attempted or (isinstance(exc, HTTPFailure)
-                                                  and exc.kind in ('validation', 'limit')):
+            if not self._submission_attempted or (
+                isinstance(exc, HTTPFailure) and (exc.kind in ('validation', 'limit') or exc.code == NOT_LOGGED_IN)
+            ):
                 raise
             # 页面在提交后跳转/关闭时，Playwright 也可能抛错；先回查，不据此断言失败。
             result = LoginResult(status='need_human', message='网易提交后浏览器状态不明')
@@ -497,11 +498,17 @@ __all__ = ['NeteaseBrowserPublish']
 
 
 def _publish_code(body: str) -> int:
-    """从 publishV2.do 响应体里取业务 code；1 表示成功，其余为平台拒绝。"""
+    """读取投稿回执，在平台明确要求重新登录时停止。"""
     try:
-        return int(json.loads(body).get('code', 0))
-    except Exception:
+        raw = json.loads(body).get("code")
+        if type(raw) is not int and not (isinstance(raw, str) and raw.isdigit()):
+            return 0
+        code = int(raw)
+    except (ValueError, AttributeError):
         return 0
+    raise_if_logged_out(code, request_method="POST",
+                        request_target="mp.163.com/wemedia/article/status/api/publishV2.do")
+    return code
 
 
 def _strip_html(html: str) -> str:

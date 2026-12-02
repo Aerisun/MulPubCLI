@@ -115,6 +115,19 @@ def test_account_phone_challenge_has_safe_diagnostics(readback_client):
     assert failure.value.request_target == "mp.163.com" + ACCOUNT_PATH
 
 
+@pytest.mark.parametrize("code", [100021, "100021"])
+def test_expired_account_requests_login_and_stops_readback(readback_client, code):
+    client, calls = readback_client(account_code=code)
+    with pytest.raises(HTTPFailure) as error:
+        client.verify(ARTICLE_ID)
+
+    assert error.value.kind == "authentication_required"
+    assert error.value.code == 100021
+    assert "重新登录" in error.value.user_message()
+    assert "拒绝" not in error.value.user_message()
+    assert [path for _, path, _ in calls] == [ACCOUNT_PATH]
+
+
 def test_phone_challenge_verifies_owned_article_and_retains_distribution_warning(
     readback_client,
 ):

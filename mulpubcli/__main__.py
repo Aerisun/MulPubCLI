@@ -1400,6 +1400,8 @@ def _netease_browser_publish(article: Article, store: StorageLayout) -> PublishR
     try:
         result = pb.run(headless=True)
     except HTTPFailure as exc:
+        if exc.kind == "authentication_required":
+            return PublishResult("failed", exc.user_message(), platform="netease", verification=exc.kind)
         status = "failed" if exc.kind in ("validation", "limit") else "pending"
         return PublishResult(status, f"网易浏览器发布停止：{exc}", platform="netease")
     except Exception as exc:
@@ -1449,8 +1451,11 @@ def _do_publish(platform: str, article: Article, store: StorageLayout, *,
             from .platforms.netease.client import daily_quota_reason
             try:
                 quota_reason = daily_quota_reason(client.account())
-            except HTTPFailure:
-                quota_reason = None  # 登录态等异常仍由原发布流程处理。
+            except HTTPFailure as exc:
+                if exc.kind in ("authentication_required", "verification_required"):
+                    return PublishResult("failed", "尚未提交文章；" + exc.user_message(),
+                                         platform=platform, verification=exc.kind)
+                quota_reason = None
             if quota_reason:
                 return PublishResult('failed', quota_reason, platform='netease')
             return _netease_browser_publish(article, store)
