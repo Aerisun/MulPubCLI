@@ -88,9 +88,21 @@ class ResultLedger:
         return match.group(1) if match else None
 
     def _path(self, platform: str, article: Article) -> Path:
+        if article.submission_key is not None:
+            return self._submission_path(platform, article.submission_key)
         content = json.dumps([article.title, article.body], ensure_ascii=False).encode("utf-8")
         digest = hashlib.sha256(content).hexdigest()[:20]
         return self.directory / f"{platform}-{digest}.json"
+
+    def _submission_path(self, platform: str, submission_key: str) -> Path:
+        digest = hashlib.sha256(submission_key.encode("utf-8")).hexdigest()
+        return self.directory / f"{platform}-submission-{digest}.json"
+
+    def task_record(self, platform: str, submission_key: str, task_id: str) -> dict:
+        """Recover this task's original receipt without reading temporary media."""
+        with self._locked():
+            path = self._submission_path(platform, submission_key)
+            return self._task_record(path, task_id)
 
     def legacy_task_record(self, platform: str, task_id: str) -> dict:
         """Find a pre-submission-key receipt, even if its media directory is gone."""
@@ -102,6 +114,14 @@ class ResultLedger:
                 if data.get("task_id") == task_id:
                     return data
             return {}
+
+    def _task_record(self, path: Path, task_id: str) -> dict:
+        for candidate in [path, *self.directory.glob(f"{path.stem}-attempt-*.json")]:
+            if candidate.exists():
+                data = self._read(candidate)
+                if data.get("task_id") == task_id:
+                    return data
+        return {}
 
     def migrate_record(self, platform: str, article: Article, *, original_cover=None):
         """Associate a legacy record only after recomputing its original full-input key."""
@@ -135,6 +155,56 @@ class ResultLedger:
                 os.replace(path, archive)
             return self._save(platform, article, PublishResult(
                 'pending', '已开始提交；中断后请先回查', platform=platform))
+
+    def begin_task_attempt(
+        self,
+        platform: str,
+        article: Article,
+        task_id: str,
+        *,
+        deleted_remote_id: str | None = None,
+    ) -> str:
+        """Start one app task once, preserving older submission evidence."""
+        with self._locked():
+            path = self._path(platform, article)
+            state = self._task_attempt_status(path, platform, task_id, deleted_remote_id)
+            if state != "ready":
+                return state
+            if path.exists():
+                archive = path.with_name(f"{path.stem}-attempt-{uuid.uuid4().hex}.json")
+                os.replace(path, archive)
+            started = self._save(
+                platform,
+                article,
+                PublishResult(
+                    "pending", "提交已开始；异常后先回查状态", platform=platform
+                ),
+            )
+            current = self._read(started)
+            current["task_id"] = task_id
+            private_json(started, current)
+            return "started"
+
+    def task_attempt_status(self, platform: str, submission_key: str, task_id: str,
+                            *, deleted_remote_id: str | None = None) -> str:
+        """Inspect submission evidence without reserving or starting a write."""
+        with self._locked():
+            return self._task_attempt_status(self._submission_path(platform, submission_key),
+                                             platform, task_id, deleted_remote_id)
+
+    def _task_attempt_status(self, path, platform, task_id, deleted_remote_id):
+        if self._task_record(path, task_id):
+            return "replayed"
+        if not path.exists():
+            return "ready"
+        previous = self._read(path)
+        if deleted_remote_id is not None:
+            return "ready" if str(previous.get("remote_id") or "") == deleted_remote_id else "blocked"
+        rejected_wechat = (platform == 'wechat' and previous.get('verification') == 'rejected'
+                           and str(previous.get('remote_id') or '').startswith('publish:'))
+        if previous.get("status") != "failed" or (previous.get("remote_id") and not rejected_wechat):
+            return "blocked"
+        return "ready"
 
     def save(self, platform: str, article: Article, result: PublishResult) -> Path:
         with self._locked():

@@ -350,3 +350,15 @@ def test_legacy_submission_recovery_uses_original_task_and_platform(tmp_path):
     (tmp_path / "netease-old.json").write_text('{"task_id":"other","remote_id":"100"}')
     assert ledger.legacy_task_record("sohu", "original")["remote_id"] == "42"
     assert ledger.legacy_task_record("sohu", "other") == {}
+
+
+def test_sohu_task_preflight_inspects_same_publication_across_materializations(tmp_path):
+    ledger = cli.ResultLedger(tmp_path)
+    first = Article("标题", "![图](/first/image.png)", tmp_path / "first", submission_key="publication")
+    second = Article("标题", "![图](/second/image.png)", tmp_path / "second", submission_key="publication")
+    assert ledger.task_attempt_status("sohu", "publication", "task") == "ready"
+    assert ledger.begin_task_attempt("sohu", first, "task") == "started"
+    assert ledger.task_attempt_status("sohu", "publication", "task") == "replayed"
+    assert ledger.begin_task_attempt("sohu", second, "task") == "replayed"
+    assert ledger.task_attempt_status("sohu", "publication", "other-task") == "blocked"
+    assert ledger.task_record("sohu", "publication", "task")["status"] == "pending"

@@ -78,6 +78,7 @@ class Article:
     summary: str | None = None          # From <!-- summary: ... --> directive
     body_images: tuple[Path, ...] = field(default_factory=tuple)  # In-body local images
     source_dir: Path | None = field(default=None)  # Markdown file dir, for relative image resolution
+    submission_key: str | None = None  # Host publication identity, independent of temporary media paths
 
     @classmethod
     def load(cls, source: Path) -> Article:
