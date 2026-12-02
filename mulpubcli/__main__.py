@@ -765,7 +765,8 @@ def _credential_health(path: Path, qr_path: Path) -> dict:
     return result
 
 
-def _probe_credential(platform: str, store: StorageLayout, *, proxy: str | None = None) -> dict:
+def _probe_credential(platform: str, store: StorageLayout, *, proxy: str | None = None,
+                      auto_renew: bool = True) -> dict:
     """Live-probe a saved credential against its platform, not a static file guess.
 
     静态猜测会因平台凭证格式不同而误判（如小红书凭证存 cookie 字符串而非 cookies 列表，
@@ -777,21 +778,26 @@ def _probe_credential(platform: str, store: StorageLayout, *, proxy: str | None 
         return {"status": "needs_login", "credential_path": str(path)}
     client = None
     try:
-        client = _load_client(platform, store, proxy=proxy)
+        client = _load_client(platform, store, proxy=proxy, auto_renew=auto_renew)
         if platform == "xiaohongshu":
             info = client.statuses()          # 已认证接口：创作者笔记列表
             identity = {}
         else:
             info = client.account()           # 返回 {id, user_id|name,...}
             identity = {k: info[k] for k in ("id", "user_id") if info.get(k)}
+            if platform == "sohu" and not auto_renew:
+                # Sohu can rotate cookies while checking works access. Unlike
+                # the other cookie clients, its account() does not save them.
+                client.save(path)
         return {**_login_result(platform, path, message='登录态实时核验有效',
                                 info=info if platform != 'xiaohongshu' else None),
                 **identity}
     except HTTPFailure as exc:
         details = exc.safe_details()
         status = 'unreachable'
-        if exc.kind in ("authentication_required", "platform_rejected", "verification_required",
-                        "account_setup_required", "account_mismatch"):
+        if exc.kind in ("authentication_required", "verification_required") or (
+            auto_renew and exc.kind in ("platform_rejected", "account_setup_required", "account_mismatch")
+        ):
             status = 'needs_login'
         return {'status': status, 'credential_path': str(path),
                 'message': exc.user_message(), **details}
@@ -1427,14 +1433,20 @@ def _netease_browser_publish(article: Article, store: StorageLayout) -> PublishR
                          platform="netease")
 
 
+def _unsubmitted_login_failure(platform: str, error: HTTPFailure) -> PublishResult:
+    message = error.user_message()
+    if platform == "netease" and error.kind == "verification_required" and error.code in (100030, "100030"):
+        message = "请在网易号后台完成手机号验证后重新登录（平台代码 100030）"
+    return PublishResult("failed", "尚未提交文章；" + message, platform=platform, verification=error.safe_details()["kind"])
+
+
 def _do_publish(platform: str, article: Article, store: StorageLayout, *,
                 proxy: str | None = None, declaration: str = 'none') -> PublishResult:
     try:
         client = _load_client(platform, store, proxy=proxy)
     except HTTPFailure as exc:
         # Loading/renewing credentials cannot have submitted this article.
-        return PublishResult('failed', '尚未提交文章；' + exc.user_message(),
-                             platform=platform, verification=exc.safe_details()['kind'])
+        return _unsubmitted_login_failure(platform, exc)
     except (FileNotFoundError, PermissionError, ValueError):
         return PublishResult('failed', '尚未提交文章；保存的登录凭证不可用，请重新登录',
                              platform=platform, verification='local_state_invalid')
@@ -1453,8 +1465,7 @@ def _do_publish(platform: str, article: Article, store: StorageLayout, *,
                 quota_reason = daily_quota_reason(client.account())
             except HTTPFailure as exc:
                 if exc.kind in ("authentication_required", "verification_required"):
-                    return PublishResult("failed", "尚未提交文章；" + exc.user_message(),
-                                         platform=platform, verification=exc.kind)
+                    return _unsubmitted_login_failure(platform, exc)
                 quota_reason = None
             if quota_reason:
                 return PublishResult('failed', quota_reason, platform='netease')

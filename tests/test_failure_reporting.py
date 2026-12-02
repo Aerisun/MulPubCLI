@@ -293,3 +293,38 @@ def test_session_probe_local_credential_errors_are_safe_and_actionable(tmp_path,
     assert result["kind"] == "local_state_invalid"
     assert "登录信息" in result["message"]
     assert "secret" not in json.dumps(result)
+
+
+def test_read_only_probe_persists_verified_sohu_cookie_without_password_login(tmp_path, monkeypatch):
+    store = StorageLayout(tmp_path)
+    path = store.credentials("sohu")
+    session = requests.Session()
+    client = SohuWeb(session=session, account_id="123")
+    session.cookies.set("t", "before", domain="mp.sohu.com", path="/")
+    client.save(path)
+    verified = []
+
+    def account(self):
+        verified.append(self.account_id)
+        self.http.session.cookies.set("t", "after", domain="mp.sohu.com", path="/", expires=2000000000)
+        return {"id": self.account_id, "name": "Synthetic"}
+
+    monkeypatch.setattr(SohuWeb, "account", account)
+    monkeypatch.setattr(cli, "_auto_renew_credentials", lambda *a, **k: pytest.fail("password login"))
+    result = cli._probe_credential("sohu", store, auto_renew=False)
+    assert verified == ["123"]
+    assert result["status"] == "authenticated"
+    restored = SohuWeb.load(path)
+    try:
+        assert restored.http.session.cookies.get("t") == "after"
+    finally:
+        restored.close()
+
+    before_failure = path.read_bytes()
+    def expired(self):
+        self.http.session.cookies.set("t", "unverified", domain="mp.sohu.com", path="/")
+        raise HTTPFailure("expired", kind="authentication_required", code=1211)
+
+    monkeypatch.setattr(SohuWeb, "account", expired)
+    assert cli._probe_credential("sohu", store, auto_renew=False)["status"] == "needs_login"
+    assert path.read_bytes() == before_failure

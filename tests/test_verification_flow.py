@@ -464,6 +464,24 @@ def test_toutiao_content_mismatch_still_returns_article_link():
     assert result.url == "https://www.toutiao.com/article/456/"
 
 
+@pytest.mark.parametrize("stage", ["account", "upload_image", "call"])
+def test_toutiao_expired_login_keeps_failure_kind_and_submission_certainty(tmp_path, stage):
+    client = ToutiaoWeb.__new__(ToutiaoWeb)
+    client.account = lambda: None
+    client.account_id = "999"
+    client.mobile_bound = True
+    client.upload_image = lambda _path: {"url": "https://example.com/image", "uri": "image", "width": 1, "height": 1}
+    client.prepare_csrf = lambda: None
+    def fail(*args, **kwargs):
+        raise HTTPFailure("raw-secret", kind="authentication_required", code=100004)
+    setattr(client, stage, fail)
+
+    result = client.publish(_article(tmp_path))
+    assert result.status == ("pending" if stage == "call" else "failed")
+    assert result.verification == "authentication_required"
+    assert "重新登录" in result.message and "raw-secret" not in result.message
+
+
 def test_toutiao_checkpoints_cover_and_body_media(tmp_path):
     (tmp_path / "body.jpg").write_bytes(b"image")
     (tmp_path / "article.md").write_text(

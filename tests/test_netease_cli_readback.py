@@ -89,6 +89,7 @@ def test_publish_does_not_enable_phone_check_readback_exception(tmp_path, phone_
     assert result.status == "failed"
     assert result.verification == "verification_required"
     assert "尚未提交" in result.message
+    assert "网易号后台完成手机号验证" in result.message
     assert phone_check_clients == [("GET", "/wemedia/navinfo.do")]
 
 
