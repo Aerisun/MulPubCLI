@@ -200,6 +200,8 @@ class ResultLedger:
         previous = self._read(path)
         if deleted_remote_id is not None:
             return "ready" if str(previous.get("remote_id") or "") == deleted_remote_id else "blocked"
+        if platform == "sohu" and (previous.get("url") or previous.get("stage") in {"draft", "submitted"}):
+            return "blocked"
         rejected_wechat = (platform == 'wechat' and previous.get('verification') == 'rejected'
                            and str(previous.get('remote_id') or '').startswith('publish:'))
         if previous.get("status") != "failed" or (previous.get("remote_id") and not rejected_wechat):

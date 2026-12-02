@@ -362,3 +362,19 @@ def test_sohu_task_preflight_inspects_same_publication_across_materializations(t
     assert ledger.begin_task_attempt("sohu", second, "task") == "replayed"
     assert ledger.task_attempt_status("sohu", "publication", "other-task") == "blocked"
     assert ledger.task_record("sohu", "publication", "task")["status"] == "pending"
+
+
+@pytest.mark.parametrize("evidence", [
+    {"url": "https://www.sohu.com/a/987_654"},
+    {"stage": "submitted"},
+    {"stage": "draft"},
+])
+def test_sohu_failed_receipt_without_remote_id_still_blocks_other_tasks(tmp_path, evidence):
+    ledger = cli.ResultLedger(tmp_path)
+    article = Article("审核稿", "原文", tmp_path / "cover", submission_key="publication")
+    path = ledger._path("sohu", article)
+    original = {"platform": "sohu", "task_id": "original", "status": "failed", **evidence}
+    path.write_text(json.dumps(original))
+    assert ledger.task_attempt_status("sohu", "publication", "another") == "blocked"
+    assert ledger.begin_task_attempt("sohu", article, "another") == "blocked"
+    assert json.loads(path.read_text()) == original
