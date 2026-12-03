@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from mulpubcli.http import HTTPFailure
@@ -21,11 +22,16 @@ _URS = 'reg.163.com'
 _LOGIN_URL = 'https://mp.163.com/'
 
 
+class _LoginPageError(Exception):
+    """An actionable login-page failure that is safe to show to the customer."""
+
+
 class NeteaseLogin:
     """驱动一次网易浏览器登录并导出凭证到持久化文件。"""
 
     def __init__(self, phone: str, password: str, destination: Path,
-                 *, account_id: str = '', fresh_browser: bool = False):
+                 *, account_id: str = '', fresh_browser: bool = False,
+                 on_submitted: Callable[[], None] | None = None):
         if not isinstance(phone, str) or not isinstance(password, str):
             raise ValueError('网易手机号与密码须为字符串')
         if '\r' in phone or '\n' in phone or '\r' in password or '\n' in password:
@@ -35,6 +41,7 @@ class NeteaseLogin:
         self.destination = destination
         self.account_id = account_id
         self.fresh_browser = fresh_browser
+        self.on_submitted = on_submitted
 
     # ─────────────────────────────────────────────
     # perform 回调：自动填 URS 登录表单并提交
@@ -116,7 +123,7 @@ class NeteaseLogin:
                 return False
             urs = next((f for f in page.frames if _URS in f.url), None)
         if urs is None:
-            return True
+            raise _LoginPageError("网易登录表单未加载，请稍后重试")
         if (
             self._has_authenticated_cookies(ctx.cookies())
             and self._capture_after_login(page)
@@ -144,7 +151,9 @@ class NeteaseLogin:
             urs_url_before_submit = urs.url
             urs.click(".u-loginbtn", timeout=4000)
         except Exception:
-            return True   # 提交未完成，交由等待/重试路径
+            raise _LoginPageError("未能提交网易登录表单，请重试") from None
+        if self.on_submitted is not None:
+            self.on_submitted()
         # 以实际跳转或验证控件为完成信号；短间隔仅用于检测跨域 iframe 状态。
         deadline = time.monotonic() + 40
         while time.monotonic() < deadline:
@@ -166,7 +175,7 @@ class NeteaseLogin:
             if yidun:
                 return True
             page.wait_for_timeout(250)
-        return True
+        raise _LoginPageError("网易尚未确认登录，请到网易号官网查看账号状态后重试")
 
     # ─────────────────────────────────────────────
     # 入口
@@ -189,9 +198,18 @@ class NeteaseLogin:
             if self.fresh_browser:
                 browser_options['profile_name'] = None
             loginer = PlaywrightLoginer(**browser_options)
-            result = loginer.login(_LOGIN_URL, self._perform, headless=headless,
-                                   wait_after_auto_ms=0, wait_between_checks_ms=1000,
-                                   max_human_wait_ms=300_000, viewport=(1360, 900))
+            try:
+                result = loginer.login(_LOGIN_URL, self._perform, headless=headless,
+                                       wait_after_auto_ms=0, wait_between_checks_ms=1000,
+                                       max_human_wait_ms=300_000, viewport=(1360, 900))
+            except _LoginPageError as exc:
+                return {"platform": "netease", "status": "failed", "message": str(exc)}
+            if result.status == "need_human":
+                return {
+                    "platform": "netease",
+                    "status": "need_human",
+                    "message": "请前往网易号官网完成安全验证，再回到此处重新登录",
+                }
             exported = {'platform': 'netease', 'message': result.message}
             if result.status != 'ok':
                 exported['status'] = result.status
