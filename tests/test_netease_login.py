@@ -52,6 +52,44 @@ class NeteaseLoginTests(unittest.TestCase):
 
             self.assertEqual(names, {'NTESwebSI', 'P_INFO', 'S_INFO'})
 
+    def test_login_progress_and_terminal_reason_match_page_evidence(self):
+        from types import SimpleNamespace
+
+        cases = (
+            ("missing_frame", "failed", "登录表单", False),
+            ("form_error", "failed", "提交", False),
+            ("challenge", "need_human", "网易号官网", True),
+            ("no_result", "failed", "确认登录", True),
+        )
+        for stage, status, message, submitted in cases:
+            with self.subTest(stage=stage), TemporaryDirectory() as root:
+                destination = Path(root) / "netease.json"
+                destination.write_text("previous", encoding="utf-8")
+                progress = Mock()
+                login = NeteaseLogin("fixture", "fixture", destination, on_submitted=progress)
+                frame = Mock(url="https://reg.163.com/")
+                frame.eval_on_selector_all.return_value = int(stage == "challenge")
+                if stage == "form_error":
+                    frame.click.side_effect = RuntimeError("sensitive browser data")
+                page = Mock(url="https://mp.163.com/login.html")
+                page.frames = [] if stage == "missing_frame" else [frame]
+                context = Mock()
+                context.cookies.return_value = []
+                ticks = iter((0, 60)) if stage == "missing_frame" else iter((0, 0, 1, 60))
+                def perform(_url, callback, **kwargs):
+                    human = callback(page, None, context)
+                    return SimpleNamespace(status="need_human" if human else "ok", message="")
+                with patch("mulpubcli.browser.PlaywrightLoginer") as browser, patch(
+                    "mulpubcli.platforms.netease.login.time.monotonic", side_effect=ticks
+                ):
+                    browser.return_value.login.side_effect = perform
+                    result = login.run()
+                self.assertEqual(result["status"], status)
+                self.assertIn(message, result["message"])
+                self.assertNotIn("sensitive", result["message"])
+                self.assertEqual(progress.call_count, int(submitted))
+                self.assertEqual(destination.read_text(), "previous")
+
     def test_failed_verification_preserves_existing_credential(self):
         with TemporaryDirectory() as root:
             target = Path(root) / 'netease.json'
