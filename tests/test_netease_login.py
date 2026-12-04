@@ -12,6 +12,60 @@ from mulpubcli.platforms.netease.login import NeteaseLogin
 
 
 class NeteaseLoginTests(unittest.TestCase):
+    def test_official_mobile_verification_page_takes_priority_over_old_login_signals(self):
+        with TemporaryDirectory() as root:
+            dest = Path(root) / "netease.json"
+            dest.write_text("previous", encoding="utf-8")
+            login = NeteaseLogin("fixture", "fixture", dest)
+            page = Mock(url="https://mp.163.com/verify.html")
+            page.evaluate.return_value = "mobile"
+            def visit(_url, perform, **_kwargs):
+                return LoginResult(status="need_human" if perform(page, None, Mock()) else "ok")
+            with patch("mulpubcli.browser.PlaywrightLoginer.login", side_effect=visit), patch.object(
+                login, "_has_authenticated_cookies", return_value=True
+            ), patch.object(login, "_capture_after_login", return_value=True):
+                result = login.run()
+            self.assertEqual(result["status"], "need_human")
+            self.assertIn("短信", result["message"])
+            self.assertIn("网易号官网", result["message"])
+            self.assertEqual(dest.read_text(), "previous")
+            page.click.assert_not_called()
+
+    def test_manual_login_checks_editor_after_confirming_the_bound_account(self):
+        for screen, expected in (("editor", "编辑器已打开"), ("mobile", "短信"), ("unavailable", "未能确认")):
+            with self.subTest(screen=screen), TemporaryDirectory() as root:
+                from playwright.sync_api import TimeoutError as PlaywrightTimeout
+                dest = Path(root) / "netease.json"
+                login = NeteaseLogin("fixture", "fixture", dest, account_id="owner")
+                page, client = Mock(), Mock()
+                order = []
+                def perform(*_args):
+                    login.destination.write_text("verified", encoding="utf-8")
+                    return False
+                def visit(_url, callback, **_kwargs):
+                    callback(page, None, Mock())
+                    return LoginResult(status="ok")
+                def account():
+                    order.append("account")
+                    return {"id": "owner", "account_details": {"today_published": 1, "daily_publish_limit": 6}}
+                client.account.side_effect = account
+                page.wait_for_function.return_value.json_value.return_value = screen
+                if screen == "unavailable":
+                    page.goto.side_effect = PlaywrightTimeout("private browser diagnostics")
+                with patch("mulpubcli.browser.PlaywrightLoginer.login", side_effect=visit), patch.object(
+                    login, "_perform", side_effect=perform
+                ), patch.object(NeteaseWeb,"load",return_value=client):
+                    result = login.run(on_publish_check=lambda: order.append("editor"))
+                self.assertEqual(order, ["account", "editor"])
+                self.assertEqual(result["status"], "ok")
+                self.assertIn(expected, result["message"])
+                self.assertIn("1/6", result["message"])
+                self.assertNotIn("private", result["message"])
+                self.assertEqual(dest.read_text(), "verified")
+                self.assertEqual(page.goto.call_args.args[0], "https://mp.163.com/subscribe_v4/index.html#/article-publish")
+                page.click.assert_not_called()
+                page.fill.assert_not_called()
+
     def test_account_reports_publish_quota_from_verified_response(self):
         client = NeteaseWeb.__new__(NeteaseWeb)
         client._authenticated = lambda: True
@@ -27,6 +81,32 @@ class NeteaseLoginTests(unittest.TestCase):
         self.assertEqual(info['account_details'], {
             'article_count': 8, 'today_published': 2, 'daily_publish_limit': 6,
         })
+
+    def test_editor_is_not_opened_if_identity_is_unconfirmed(self):
+        for reason in ("phone", "mismatch"):
+            with self.subTest(reason=reason), TemporaryDirectory() as root:
+                target = Path(root) / "netease.json"
+                target.write_text("previous", encoding="utf-8")
+                login = NeteaseLogin("fixture", "fixture", target, account_id="expected")
+                client, notify, page = Mock(), Mock(), Mock()
+                if reason == "phone":
+                    client.account.side_effect = HTTPFailure("private", kind="verification_required", code=100030)
+                else:
+                    client.account.return_value = {"id": "another-account"}
+                def visit(_url, perform, **_kwargs):
+                    login.destination.write_text("provisional", encoding="utf-8")
+                    perform(page, None, Mock())
+                    return LoginResult(status="ok")
+                with patch("mulpubcli.browser.PlaywrightLoginer.login", side_effect=visit), patch.object(
+                    login, "_perform", return_value=False
+                ), patch.object(NeteaseWeb, "load", return_value=client):
+                    result = login.run(on_publish_check=notify)
+                self.assertEqual(result["status"], "need_human" if reason == "phone" else "failed")
+                self.assertIn("手机" if reason == "phone" else "不一致", result["message"])
+                self.assertNotIn("private", result["message"])
+                self.assertEqual(target.read_text(), "previous")
+                notify.assert_not_called()
+                page.goto.assert_not_called()
 
     def test_export_keeps_parent_domain_cookies_needed_for_account(self):
         with TemporaryDirectory() as root:
