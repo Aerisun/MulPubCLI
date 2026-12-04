@@ -17,6 +17,11 @@ from collections.abc import Callable
 from pathlib import Path
 
 from mulpubcli.http import HTTPFailure
+from .editor_access import (
+    MOBILE_LOGIN_MESSAGE,
+    mobile_verification_visible,
+    publish_access_message,
+)
 
 _URS = 'reg.163.com'
 _LOGIN_URL = 'https://mp.163.com/'
@@ -24,6 +29,15 @@ _LOGIN_URL = 'https://mp.163.com/'
 
 class _LoginPageError(Exception):
     """An actionable login-page failure that is safe to show to the customer."""
+
+
+class _MobileVerificationRequired(Exception):
+    """NetEase is requesting the account holder's phone verification."""
+
+
+def _check_mobile_gate(page) -> None:
+    if mobile_verification_visible(page):
+        raise _MobileVerificationRequired
 
 
 class NeteaseLogin:
@@ -104,6 +118,7 @@ class NeteaseLogin:
 
     def _perform(self, page, browser, ctx) -> bool:
         """自动完成 URS 手机密码登录；返回 True=需要真人环节，False=已完成。"""
+        _check_mobile_gate(page)
         if (
             'login.html' not in page.url
             and self._has_authenticated_cookies(ctx.cookies())
@@ -115,6 +130,7 @@ class NeteaseLogin:
         urs = next((f for f in page.frames if _URS in f.url), None)
         while urs is None and time.monotonic() < frame_deadline:
             page.wait_for_timeout(100)
+            _check_mobile_gate(page)
             if (
                 'login.html' not in page.url
                 and self._has_authenticated_cookies(ctx.cookies())
@@ -157,6 +173,7 @@ class NeteaseLogin:
         # 以实际跳转或验证控件为完成信号；短间隔仅用于检测跨域 iframe 状态。
         deadline = time.monotonic() + 40
         while time.monotonic() < deadline:
+            _check_mobile_gate(page)
             navigated = (
                 page.url != page_url_before_submit
                 or urs.url != urs_url_before_submit
@@ -181,27 +198,95 @@ class NeteaseLogin:
     # 入口
     # ─────────────────────────────────────────────
 
-    def run(self, *, headless: bool = True) -> dict:
-        """执行一次登录，返回凭证摘要；浏览器用完即关。"""
-        from mulpubcli.browser import PlaywrightLoginer
+    def _verify_credential(self, staged: Path) -> dict:
         from .client import NeteaseWeb
+
+        try:
+            client = NeteaseWeb.load(staged)
+            try:
+                info = client.account()
+                if self.account_id and str(info.get("id", "")) != str(self.account_id):
+                    return {
+                        "platform": "netease",
+                        "status": "failed",
+                        "message": "浏览器登录的网易账号与原账号不一致，未替换凭证",
+                    }
+                client.save(staged)
+            finally:
+                client.close()
+        except HTTPFailure as exc:
+            phone_check = (
+                exc.kind == "verification_required" and str(exc.code) == "100030"
+            )
+            return {
+                "platform": "netease",
+                "status": "need_human" if phone_check else "failed",
+                "message": MOBILE_LOGIN_MESSAGE
+                if phone_check
+                else f"凭证已导出但核验失败：{exc.user_message()}",
+                **exc.safe_details(),
+            }
+        return {
+            "platform": "netease",
+            "status": "ok",
+            "account_id": info.get("id", ""),
+            "username": info.get("name", ""),
+            "account_details": info.get("account_details", {}),
+            "message": "浏览器登录成功，网易号登录态已生效",
+        }
+
+    def run(
+        self,
+        *,
+        headless: bool = True,
+        on_publish_check: Callable[[], None] | None = None,
+    ) -> dict:
+        """核验当前账号。显式请求发文检查时，通知调用方并在同一浏览器中只读打开发文页。"""
+        from mulpubcli.browser import PlaywrightLoginer
 
         target = self.destination
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd, name = tempfile.mkstemp(prefix='.netease-login-', suffix='.json', dir=target.parent)
+        fd, name = tempfile.mkstemp(
+            prefix=".netease-login-", suffix=".json", dir=target.parent
+        )
         os.close(fd)
         staged = Path(name)
         staged.unlink()
         self.destination = staged
+        verified = None
+
+        def login_and_check(page, browser, ctx):
+            nonlocal verified
+            human = self._perform(page, browser, ctx)
+            if not human and on_publish_check is not None and staged.is_file():
+                verified = self._verify_credential(staged)
+                if verified["status"] == "ok":
+                    on_publish_check()
+                    verified["message"] = publish_access_message(page, verified)
+            return human
+
         try:
-            browser_options = {'storage_state_dir': target.parent}
+            browser_options = {"storage_state_dir": target.parent}
             if self.fresh_browser:
-                browser_options['profile_name'] = None
+                browser_options["profile_name"] = None
             loginer = PlaywrightLoginer(**browser_options)
             try:
-                result = loginer.login(_LOGIN_URL, self._perform, headless=headless,
-                                       wait_after_auto_ms=0, wait_between_checks_ms=1000,
-                                       max_human_wait_ms=300_000, viewport=(1360, 900))
+                result = loginer.login(
+                    _LOGIN_URL,
+                    login_and_check,
+                    headless=headless,
+                    wait_after_auto_ms=0,
+                    wait_between_checks_ms=1000,
+                    max_human_wait_ms=300_000,
+                    viewport=(1360, 900),
+                )
+            except _MobileVerificationRequired:
+                return {
+                    "platform": "netease",
+                    "status": "need_human",
+                    "kind": "verification_required",
+                    "message": MOBILE_LOGIN_MESSAGE,
+                }
             except _LoginPageError as exc:
                 return {"platform": "netease", "status": "failed", "message": str(exc)}
             if result.status == "need_human":
@@ -210,34 +295,21 @@ class NeteaseLogin:
                     "status": "need_human",
                     "message": "请前往网易号官网完成安全验证，再回到此处重新登录",
                 }
-            exported = {'platform': 'netease', 'message': result.message}
-            if result.status != 'ok':
-                exported['status'] = result.status
+            exported = {"platform": "netease", "message": result.message}
+            if result.status != "ok":
+                exported["status"] = result.status
                 return exported
             if not staged.is_file():
-                return {'platform': 'netease', 'status': 'failed',
-                        'message': '浏览器未导出网易登录凭证'}
-            # 先用纯 HTTP 核验暂存凭证，通过后才替换现有登录态。
-            try:
-                client = NeteaseWeb.load(staged)
-                try:
-                    info = client.account()
-                    if self.account_id and str(info.get('id', '')) != str(self.account_id):
-                        return {'platform': 'netease', 'status': 'failed',
-                                'message': '浏览器登录的网易账号与原账号不一致，未替换凭证'}
-                    client.save(staged)
-                finally:
-                    client.close()
-            except HTTPFailure as exc:
-                return {'platform': 'netease', 'status': 'failed',
-                        'message': f'凭证已导出但核验失败：{exc.user_message()}',
-                        **exc.safe_details()}
-            os.replace(staged, target)
-            return {'platform': 'netease', 'status': 'ok',
-                    'account_id': info.get('id', ''),
-                    'username': info.get('name', ''),
-                    'account_details': info.get('account_details', {}),
-                    'message': '浏览器登录成功，网易号登录态已生效'}
+                return {
+                    "platform": "netease",
+                    "status": "failed",
+                    "message": "浏览器未导出网易登录凭证",
+                }
+            if verified is None:
+                verified = self._verify_credential(staged)
+            if verified["status"] == "ok":
+                os.replace(staged, target)
+            return verified
         finally:
             self.destination = target
             staged.unlink(missing_ok=True)
