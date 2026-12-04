@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -45,7 +46,8 @@ class NeteaseLogin:
 
     def __init__(self, phone: str, password: str, destination: Path,
                  *, account_id: str = '', fresh_browser: bool = False,
-                 on_submitted: Callable[[], None] | None = None):
+                 on_submitted: Callable[[], None] | None = None,
+                 cancel_event: threading.Event | None = None):
         if not isinstance(phone, str) or not isinstance(password, str):
             raise ValueError('网易手机号与密码须为字符串')
         if '\r' in phone or '\n' in phone or '\r' in password or '\n' in password:
@@ -56,6 +58,11 @@ class NeteaseLogin:
         self.account_id = account_id
         self.fresh_browser = fresh_browser
         self.on_submitted = on_submitted
+        self.cancel_event = cancel_event
+
+    def _check_cancelled(self) -> None:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise _LoginPageError("已取消本次网易登录")
 
     # ─────────────────────────────────────────────
     # perform 回调：自动填 URS 登录表单并提交
@@ -101,6 +108,7 @@ class NeteaseLogin:
         previous = None
         stable = 0
         for _ in range(24):
+            self._check_cancelled()
             cookies = page.context.cookies()
             # Wait for the complete 163.com cookie jar to settle. Cookies beyond
             # the authentication trio can arrive later and are needed by platform APIs.
@@ -118,6 +126,7 @@ class NeteaseLogin:
 
     def _perform(self, page, browser, ctx) -> bool:
         """自动完成 URS 手机密码登录；返回 True=需要真人环节，False=已完成。"""
+        self._check_cancelled()
         _check_mobile_gate(page)
         if (
             'login.html' not in page.url
@@ -130,6 +139,7 @@ class NeteaseLogin:
         urs = next((f for f in page.frames if _URS in f.url), None)
         while urs is None and time.monotonic() < frame_deadline:
             page.wait_for_timeout(100)
+            self._check_cancelled()
             _check_mobile_gate(page)
             if (
                 'login.html' not in page.url
@@ -165,7 +175,10 @@ class NeteaseLogin:
                 pass
             page_url_before_submit = page.url
             urs_url_before_submit = urs.url
+            self._check_cancelled()
             urs.click(".u-loginbtn", timeout=4000)
+        except _LoginPageError:
+            raise
         except Exception:
             raise _LoginPageError("未能提交网易登录表单，请重试") from None
         if self.on_submitted is not None:
@@ -173,6 +186,7 @@ class NeteaseLogin:
         # 以实际跳转或验证控件为完成信号；短间隔仅用于检测跨域 iframe 状态。
         deadline = time.monotonic() + 40
         while time.monotonic() < deadline:
+            self._check_cancelled()
             _check_mobile_gate(page)
             navigated = (
                 page.url != page_url_before_submit
@@ -258,8 +272,10 @@ class NeteaseLogin:
         def login_and_check(page, browser, ctx):
             nonlocal verified
             human = self._perform(page, browser, ctx)
+            self._check_cancelled()
             if not human and on_publish_check is not None and staged.is_file():
                 verified = self._verify_credential(staged)
+                self._check_cancelled()
                 if verified["status"] == "ok":
                     on_publish_check()
                     verified["message"] = publish_access_message(page, verified)
@@ -271,6 +287,7 @@ class NeteaseLogin:
                 browser_options["profile_name"] = None
             loginer = PlaywrightLoginer(**browser_options)
             try:
+                self._check_cancelled()
                 result = loginer.login(
                     _LOGIN_URL,
                     login_and_check,
@@ -307,6 +324,8 @@ class NeteaseLogin:
                 }
             if verified is None:
                 verified = self._verify_credential(staged)
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                return {"platform": "netease", "status": "failed", "message": "已取消本次网易登录"}
             if verified["status"] == "ok":
                 os.replace(staged, target)
             return verified
