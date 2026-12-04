@@ -12,6 +12,30 @@ from mulpubcli.platforms.netease.login import NeteaseLogin
 
 
 class NeteaseLoginTests(unittest.TestCase):
+    def test_cancel_after_submit_stops_confirmation_and_keeps_prior_credential(self):
+        from threading import Event
+
+        with TemporaryDirectory() as root:
+            target = Path(root) / "netease.json"
+            target.write_text("previous")
+            stop = Event()
+            login = NeteaseLogin("test", "test", target, on_submitted=stop.set, cancel_event=stop)
+            frame = Mock(url="https://reg.163.com/login")
+            page = Mock(url="https://mp.163.com/login.html", frames=[frame])
+            ctx = Mock()
+            ctx.cookies.return_value = []
+
+            def visit(_url, perform, **_kwargs):
+                perform(page, None, ctx)
+                self.fail("cancelled confirmation continued")
+
+            with patch("mulpubcli.browser.PlaywrightLoginer.login", side_effect=visit):
+                result = login.run()
+            self.assertIn("取消", result["message"])
+            self.assertNotEqual(result["status"], "ok")
+            self.assertEqual(target.read_text(), "previous")
+            frame.eval_on_selector_all.assert_not_called()
+
     def test_official_mobile_verification_page_takes_priority_over_old_login_signals(self):
         with TemporaryDirectory() as root:
             dest = Path(root) / "netease.json"
