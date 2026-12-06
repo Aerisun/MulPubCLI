@@ -105,6 +105,7 @@ class SohuLoginTests(unittest.TestCase):
     def test_browser_redirect_to_public_home_falls_back_to_password_login(self):
         login = SohuLogin("phone", "password", Path("/tmp/unused-sohu.json"))
         page = Mock()
+        page.frames = []
         page.context.cookies.return_value = [{"name": "mp-cv", "value": "old"}]
         page.url = "https://v4.passport.sohu.com/fe/login"
         page.evaluate.return_value = ""
@@ -248,6 +249,7 @@ class SohuLoginTests(unittest.TestCase):
     def test_fast_path_does_not_add_long_fixed_sleeps(self):
         login = SohuLogin("phone", "password", Path("/tmp/unused-sohu.json"))
         page = Mock()
+        page.frames = []
         page.context.cookies.return_value = []
         page.url = "https://mp.sohu.com/mpfe/v4/contentManagement/news/addarticle"
         page.evaluate.return_value = ""
@@ -264,6 +266,7 @@ class SohuLoginTests(unittest.TestCase):
     def test_sms_challenge_cannot_be_reported_as_authenticated_when_unsolved(self):
         login = SohuLogin("phone", "password", Path("/tmp/unused-sohu.json"))
         page = Mock()
+        page.frames = []
         page.context.cookies.return_value = []
         page.url = "https://mp.sohu.com/clientAuth"
         page.evaluate.return_value = "短信验证"
@@ -296,6 +299,7 @@ class SohuLoginTests(unittest.TestCase):
     def test_waits_for_editor_application_before_deciding_no_sms(self):
         login = SohuLogin("phone", "password", Path("/tmp/unused-sohu.json"))
         page = Mock()
+        page.frames = []
         page.context.cookies.return_value = []
         page.url = "https://mp.sohu.com/mpfe/v4/contentManagement/news/addarticle"
         page.evaluate.side_effect = (
