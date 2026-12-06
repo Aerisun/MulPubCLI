@@ -23,6 +23,40 @@ from mulpubcli.http import HTTPFailure, save_session
 
 LOGIN_URL = "https://v4.passport.sohu.com/fe/login?appid=999801&p=password"
 EDITOR_URL = MP + "/mpfe/v4/contentManagement/news/addarticle?contentStatus=2"
+_COOLDOWN_NOTICE = re.compile(
+    r"^刷新太快了[，,]\s*请\s*([0-9]{1,5})\s*(?:s|秒)\s*后重试[。！!]?$",
+    re.IGNORECASE,
+)
+
+
+class SohuLoginRateLimited(HTTPFailure):
+    def __init__(
+        self, retry_after_seconds: int | None = None, *, status_code: int | None = None
+    ):
+        self.retry_after_seconds = retry_after_seconds
+        wait = f" {retry_after_seconds} 秒后" if retry_after_seconds else "稍后"
+        super().__init__(
+            f"搜狐提示刷新太快，请{wait}重试",
+            kind="rate_limited",
+            status_code=status_code,
+        )
+
+
+def _check_cooldown_notice(page) -> None:
+    from playwright.sync_api import Error, TimeoutError
+
+    for frame in page.frames:
+        try:
+            for notice in frame.get_by_text(_COOLDOWN_NOTICE).all():
+                if notice.is_visible():
+                    text = notice.inner_text(timeout=250)
+                    if match := _COOLDOWN_NOTICE.fullmatch(text.strip()):
+                        raise SohuLoginRateLimited(int(match[1]))
+        except TimeoutError:
+            continue
+        except Error:
+            if not frame.is_detached():
+                raise
 
 
 def _read_tty_code_until(prompt: str, deadline: float) -> str:
@@ -181,6 +215,10 @@ class SohuLogin:
             flush=True,
         )
 
+    def _check_cancelled(self) -> None:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise HTTPFailure("搜狐登录已取消", kind="verification_required")
+
     def _submit_password(self, page) -> None:
         """Keep the passport page alive through CAPTCHA and its login retry."""
         pending = []
@@ -188,6 +226,7 @@ class SohuLogin:
         password_accepted = False
         last_status = None
         last_response = None
+        next_notice_check = 0.0
 
         def on_response(response):
             location = urlsplit(response.url)
@@ -204,9 +243,23 @@ class SohuLogin:
 
         def completed():
             nonlocal challenge_required, password_accepted, last_status, last_response
+            nonlocal next_notice_check
+            self._check_cancelled()
+            now = time.monotonic()
+            if now >= next_notice_check:
+                next_notice_check = now + 0.5
+                _check_cooldown_notice(page)
             while pending:
                 response, is_password_login = pending.pop(0)
                 last_response = response
+                if response.status == 429:
+                    retry_after = response.headers.get("retry-after", "")
+                    raise SohuLoginRateLimited(
+                        int(retry_after)
+                        if re.fullmatch(r"[0-9]{1,5}", retry_after)
+                        else None,
+                        status_code=429,
+                    )
                 try:
                     payload = response.json()
                     raw_status = (
@@ -256,12 +309,11 @@ class SohuLogin:
         try:
             button = page.locator(".login-button").first
             button.wait_for(state="visible", timeout=8000)
+            self._check_cancelled()
             button.click(timeout=8000)
             deadline = time.monotonic() + 12
             human_waiting = False
             while time.monotonic() < deadline:
-                if self.cancel_event is not None and self.cancel_event.is_set():
-                    raise HTTPFailure("搜狐登录已取消", kind="verification_required")
                 if completed():
                     if human_waiting and self.on_challenge_complete is not None:
                         self.on_challenge_complete()
@@ -287,10 +339,7 @@ class SohuLogin:
                             mirror.wait_for_verification(
                                 page, is_complete=completed, on_ready=self._mirror_ready
                             )
-                        if self.cancel_event is not None and self.cancel_event.is_set():
-                            raise HTTPFailure(
-                                "搜狐登录已取消", kind="verification_required"
-                            )
+                        self._check_cancelled()
                         if self.on_challenge_complete is not None:
                             self.on_challenge_complete()
                         return
@@ -358,8 +407,7 @@ class SohuLogin:
                     response = mirror.wait_for_sms_send(
                         page, on_ready=self._mirror_ready
                     )
-                if self.cancel_event is not None and self.cancel_event.is_set():
-                    raise HTTPFailure("搜狐登录已取消", kind="verification_required")
+                self._check_cancelled()
             else:
                 print(
                     "[搜狐] 页面要求验证码；请在浏览器里完成验证，必要时再次点击获取验证码。",
@@ -564,6 +612,7 @@ class SohuLogin:
             )
 
         if not browser_authorized:
+            self._check_cancelled()
             if "passport.sohu.com" not in (page.url or ""):
                 page.goto(LOGIN_URL, timeout=45000, wait_until="domcontentloaded")
             page.fill("input[type=text]:nth-of-type(1)", self.phone)
@@ -618,6 +667,7 @@ class SohuLogin:
 
         # 第二步：搜狐要求设备授权时，由终端输入短信验证码。
         if need_human:
+            self._check_cancelled()
             if not self.allow_human:
                 raise HTTPFailure(
                     "搜狐要求短信授权，自动刷新已停止；旧凭证未替换，请通过交互式登录完成验证",
@@ -772,6 +822,7 @@ class SohuLogin:
                     "message": f"搜狐登录凭证核验失败：{exc.user_message()}",
                     **exc.safe_details(),
                 }
+            self._check_cancelled()
             os.replace(staged, target)
             self.account_id = info["id"]
             return {

@@ -30,6 +30,7 @@ def test_editor_timeout_logs_only_safe_page_classification(caplog):
 def password_page(status, *, path="/i/login"):
     page = Mock()
     page.url = LOGIN_URL
+    page.frames = []
     page.context.cookies.return_value = []
     page.evaluate.return_value = ""
     page.locator.return_value.first.is_visible.return_value = False
@@ -47,6 +48,59 @@ def password_page(status, *, path="/i/login"):
     )
     page.goto.side_effect = lambda url, **_kwargs: setattr(page, "url", url)
     return page, respond, listeners
+
+
+def test_sohu_cooldown_ends_an_open_password_verification(tmp_path, monkeypatch):
+    from mulpubcli.platforms.sohu import login as sohu
+
+    login = SohuLogin("synthetic", "synthetic", tmp_path / "sohu.json")
+    page, _, listeners = password_page(465)
+    hint = Mock()
+    hint.is_visible.return_value = False
+    hint.inner_text.return_value = "刷新太快了，请 11s 后重试"
+    iframe = Mock()
+    iframe.get_by_text.return_value.all.return_value = [hint]
+    page.frames = [iframe]
+    clock = Mock(return_value=20.0)
+    monkeypatch.setattr(sohu, "time", Mock(monotonic=clock))
+    mirror = MagicMock()
+    mirror.__enter__.return_value = mirror
+
+    def show_cooldown(original, *, is_complete, **_):
+        assert original is page
+        hint.is_visible.return_value = True
+        clock.return_value += 1
+        is_complete()
+        raise HTTPFailure("等待超时", kind="verification_required")
+
+    mirror.wait_for_verification.side_effect = show_cooldown
+    with (
+        patch("mulpubcli.browser_mirror.BrowserMirror", return_value=mirror),
+        pytest.raises(HTTPFailure) as failure,
+    ):
+        login._submit_password(page)
+    assert failure.value.kind == "rate_limited"
+    assert "11 秒后重试" in str(failure.value)
+    assert page.locator.return_value.first.click.call_count == 1
+    page.remove_listener.assert_called_once_with("response", listeners["response"])
+
+
+def test_sohu_http_rate_limit_reports_retry_after_without_reading_body(tmp_path):
+    login = SohuLogin("synthetic", "synthetic", tmp_path / "sohu.json")
+    page, _, listeners = password_page(465)
+    response = Mock(
+        url="https://v4.passport.sohu.com/i/login",
+        status=429,
+        headers={"retry-after": "11"},
+    )
+    page.locator.return_value.first.click.side_effect = lambda **_: listeners[
+        "response"
+    ](response)
+    with pytest.raises(HTTPFailure) as failure:
+        login._submit_password(page)
+    assert failure.value.kind == "rate_limited"
+    assert "11 秒后重试" in str(failure.value)
+    response.json.assert_not_called()
 
 
 @pytest.mark.parametrize("status", [465, "465", 419, 420, 42001])
@@ -306,7 +360,7 @@ def test_missing_login_response_stops_before_editor(tmp_path):
     page, _respond, listeners = password_page(200)
     page.locator.return_value.first.click.side_effect = None
     with (
-        patch("mulpubcli.platforms.sohu.login.time.monotonic", side_effect=[0, 0, 13]),
+        patch("mulpubcli.platforms.sohu.login.time.monotonic", side_effect=[0, 0, 0, 13]),
         patch.object(login, "_export") as export,
         patch.object(login, "_verify_device_session"),
     ):
