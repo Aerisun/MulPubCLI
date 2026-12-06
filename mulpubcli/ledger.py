@@ -202,6 +202,14 @@ class ResultLedger:
             return "ready" if str(previous.get("remote_id") or "") == deleted_remote_id else "blocked"
         if platform == "sohu" and (previous.get("url") or previous.get("stage") in {"draft", "submitted"}):
             return "blocked"
+        if (
+            platform == previous.get("platform") == "netease"
+            and previous.get("status") == "pending"
+            # This legacy error was raised before the title could be filled.
+            and previous.get("message") == "网易浏览器发布停止：网易 v4 编辑器未能加载（可能被带离编辑器路由）"
+            and not any(previous.get(field) for field in ("stage", "remote_id", "url", "remote_metadata"))
+        ):
+            return "ready"
         rejected_wechat = (platform == 'wechat' and previous.get('verification') == 'rejected'
                            and str(previous.get('remote_id') or '').startswith('publish:'))
         if previous.get("status") != "failed" or (previous.get("remote_id") and not rejected_wechat):

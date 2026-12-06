@@ -28,6 +28,7 @@ from mulpubcli.http import HTTPFailure
 from mulpubcli.renderer import plain_markdown_text
 
 from .client import DAILY_QUOTA_MESSAGE, NOT_LOGGED_IN, is_daily_quota_rejection, raise_if_logged_out
+from .editor_access import open_publish_editor
 
 _IMAGE_PASTE_JS = """({b64, name, mime_type}) => {
     const bin = atob(b64);
@@ -54,8 +55,6 @@ class NeteaseBrowserPublish:
         body_blocks: Markdown 原始位置对应的文字和图片块，正文带图时必填。
         cover_path:  稿件指定的封面本地路径。
     """
-
-    _URL = 'http://mp.163.com/subscribe_v4/index.html#/article-publish'
 
     def __init__(self, cookies: list[dict], title: str, html: str, *,
                  body_images: list[Path] | None = None,
@@ -256,22 +255,9 @@ class NeteaseBrowserPublish:
 
     def _perform(self, page, browser, ctx) -> bool:
         """填稿并点发布；返回 True=需要人工（异常时），False=已提交完成。"""
-        # PlaywrightLoginer 的 context 是空 profile：先注入会话 Cookie 再进编辑器。
+        # 先初始化应用保存的登录态，再通过 HTTPS 打开发文页。
         page.context.add_cookies(self._browser_cookies())
-        page.goto(self._URL, timeout=40_000, wait_until='domcontentloaded')
-        page.wait_for_timeout(4000)
-        # 编辑器需登录态加载；若被带到 lead/登录页则回编辑器路由。
-        for _ in range(4):
-            try:
-                page.wait_for_selector('textarea.netease-textarea', timeout=15_000)
-                break
-            except Exception:
-                page.goto(self._URL, timeout=30_000, wait_until='domcontentloaded')
-                page.wait_for_timeout(4000)
-        else:
-            raise HTTPFailure('网易 v4 编辑器未能加载（可能被带离编辑器路由）', kind='invalid_response')
-        page.wait_for_selector('[contenteditable="true"]', timeout=30_000)
-        page.wait_for_timeout(2500)
+        open_publish_editor(page)
         # 标题
         page.fill('textarea.netease-textarea', self.title)
         # 正文：按文档原始顺序交替贴文字/插图（先贴全部文字、图全沉底，顺序会错乱）。
@@ -467,7 +453,7 @@ class NeteaseBrowserPublish:
                                     storage_state_dir=self.dest.parent if self.dest
                                     else Path('.cache'))
         try:
-            result = loginer.login(self._URL, self._perform, headless=headless,
+            result = loginer.login('about:blank', self._perform, headless=headless, wait_after_auto_ms=0,
                                    max_human_wait_ms=timeout_ms, viewport=(1600, 1000))
         except Exception as exc:
             if not self._submission_attempted or (

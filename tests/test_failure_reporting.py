@@ -352,6 +352,34 @@ def test_legacy_submission_recovery_uses_original_task_and_platform(tmp_path):
     assert ledger.legacy_task_record("sohu", "other") == {}
 
 
+@pytest.mark.parametrize(
+    ("extra", "status"),
+    [
+        ({}, "started"),
+        ({"stage": "draft"}, "blocked"),
+        ({"remote_id": "exists"}, "blocked"),
+        ({"url": "https://www.163.com/dy/article/existing.html"}, "blocked"),
+        ({"remote_metadata": {"draft_id": "exists"}}, "blocked"),
+        ({"message": "网易提交结果未确认"}, "blocked"),
+    ],
+)
+def test_netease_retries_only_legacy_editor_failure_with_no_submission_evidence(tmp_path, extra, status):
+    ledger = cli.ResultLedger(tmp_path)
+    article = Article("标题", "正文", tmp_path / "cover")
+    path = ledger._path("netease", article)
+    original = {
+        "platform": "netease",
+        "task_id": "original",
+        "status": "pending",
+        "message": "网易浏览器发布停止：网易 v4 编辑器未能加载（可能被带离编辑器路由）",
+        **extra,
+    }
+    path.write_text(json.dumps(original))
+    assert ledger.begin_task_attempt("netease", article, "original") == "replayed"
+    assert ledger.begin_task_attempt("netease", article, "new") == status
+    assert ledger.legacy_task_record("netease", "original") == original
+
+
 def test_sohu_task_preflight_inspects_same_publication_across_materializations(tmp_path):
     ledger = cli.ResultLedger(tmp_path)
     first = Article("标题", "![图](/first/image.png)", tmp_path / "first", submission_key="publication")

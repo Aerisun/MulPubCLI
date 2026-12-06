@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
@@ -430,6 +431,71 @@ def test_netease_order_mismatch_is_failed_before_submit(tmp_path, monkeypatch):
     assert result.status == "failed"
 
 
+def test_netease_navigates_to_https_editor_after_initializing_the_session(tmp_path, monkeypatch):
+    publisher = NeteaseBrowserPublish([], "标题", "<p>正文</p>", dest=tmp_path / "auth.json", dry_run=True)
+    page = Mock()
+    page.goto.return_value.status = 200
+    page.wait_for_function.return_value.json_value.return_value = "editor"
+    operations = Mock()
+    operations.attach_mock(page.context.add_cookies, "initialize_session")
+    operations.attach_mock(page.goto, "open_editor")
+    operations.attach_mock(page.fill, "fill_title")
+
+    def login(url, perform, **_kwargs):
+        assert url == "about:blank"
+        perform(page, None, page.context)
+        return LoginResult(status="ok")
+
+    monkeypatch.setattr("mulpubcli.browser.PlaywrightLoginer.login", Mock(side_effect=login))
+    monkeypatch.setattr(publisher, "_insert_body", Mock())
+    monkeypatch.setattr(publisher, "_set_cover", Mock())
+    monkeypatch.setattr(publisher, "_verify_body_order", Mock())
+
+    assert publisher.run()["status"] == "prepared"
+    assert [call[0] for call in operations.mock_calls] == ["initialize_session", "open_editor", "fill_title"]
+    assert page.goto.call_args.args[0] == "https://mp.163.com/subscribe_v4/index.html#/article-publish"
+
+
+@pytest.mark.parametrize(
+    ("state", "kind", "message"),
+    [
+        ("mobile", "verification_required", "绑定手机"),
+        ("login", "authentication_required", "重新登录"),
+        ("timeout", "invalid_response", "编辑器"),
+    ],
+)
+def test_netease_editor_barriers_fail_before_submitting(tmp_path, monkeypatch, state, kind, message):
+    from playwright.sync_api import TimeoutError
+
+    article = _article(tmp_path)
+    store = StorageLayout(tmp_path)
+    credential = store.credentials("netease")
+    credential.parent.mkdir(parents=True, exist_ok=True)
+    credential.write_text(json.dumps({"cookies": [{"name": "fixture", "value": "fixture"}]}))
+    page = Mock()
+    page.url = "https://mp.163.com/subscribe_v4/index.html?secret=private#/article-publish"
+    page.goto.return_value.status = 200
+    if state == "timeout":
+        page.wait_for_function.side_effect = TimeoutError("private response")
+    else:
+        page.wait_for_function.return_value.json_value.return_value = state
+
+    def login(_url, perform, **_kwargs):
+        perform(page, None, page.context)
+        pytest.fail("The publisher attempted to continue past the editor barrier")
+
+    monkeypatch.setattr(NeteaseBrowserPublish, "_published_ids", lambda _: set())
+    monkeypatch.setattr("mulpubcli.browser.PlaywrightLoginer.login", Mock(side_effect=login))
+    result = _netease_browser_publish(article, store)
+
+    assert result.status == "failed"
+    assert result.verification == kind
+    assert "尚未提交" in result.message and message in result.message
+    assert "private" not in result.message
+    page.fill.assert_not_called()
+    page.click.assert_not_called()
+
+
 def test_netease_first_click_success_does_not_click_publish_again():
     publisher = NeteaseBrowserPublish([], "标题", "")
 
@@ -559,8 +625,8 @@ def test_netease_publish_flow_saves_draft_before_public_click():
         def wait_for_timeout(self, milliseconds):
             pass
 
-        def wait_for_selector(self, *args, **kwargs):
-            pass
+        def wait_for_function(self, *args, **kwargs):
+            return SimpleNamespace(json_value=lambda: "editor")
 
         def fill(self, *args, **kwargs):
             pass
