@@ -1379,6 +1379,7 @@ def _netease_browser_publish(article: Article, store: StorageLayout) -> PublishR
     import json
     from .renderer import render
     from .platforms.netease.browser_publish import NeteaseBrowserPublish
+    from .platforms.netease.editor_access import EditorAccessError
 
     cred_path = store.credentials("netease")
     if not cred_path.is_file():
@@ -1405,6 +1406,8 @@ def _netease_browser_publish(article: Article, store: StorageLayout) -> PublishR
     )
     try:
         result = pb.run(headless=True)
+    except EditorAccessError as exc:
+        return PublishResult("failed", f"尚未提交文章。{exc}", platform="netease", verification=exc.kind)
     except HTTPFailure as exc:
         if exc.kind == "authentication_required":
             return PublishResult("failed", exc.user_message(), platform="netease", verification=exc.kind)
